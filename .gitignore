@@ -1,0 +1,9 @@
+# Ignore Python and Node artifacts
+.env
+backend/.env
+.venv/
+node_modules/
+frontend/node_modules/
+/dist/
+/build/
+.DS_Store

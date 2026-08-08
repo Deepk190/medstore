@@ -1,0 +1,13 @@
+{
+  "name": "medstore-root",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently \"uvicorn backend.main:app --reload\" \"cd frontend && npm start\" \"wait-on http://localhost:3000 && electron .\""
+  },
+  "devDependencies": {
+    "concurrently": "^8.0.0",
+    "electron": "^26.0.0",
+    "wait-on": "^7.0.0"
+  }
+}
