@@ -1,0 +1,26 @@
+"build": {
+    "appId": "com.deepk190.medstore",
+    "productName": "MedStore",
+    "files": [
+      "build/**/*",
+      "electron/**/*",
+      {
+        "from": "backend/dist/backend.exe",
+        "to": "backend/backend.exe"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "createDesktopShortcut": true
+    }
+  }

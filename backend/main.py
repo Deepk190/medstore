@@ -1,14 +1,14 @@
-import os
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from backend.models import Base, Product, Batch, Supplier, Purchase, PurchaseItem, Sale, SaleItem, User
-from datetime import date
+from backend.models import Base, Product, Batch, Supplier, Purchase, PurchaseItem, Sale, SaleItem
+from datetime import date, datetime
 from dotenv import load_dotenv
-import shutil
-from passlib.hash import bcrypt
+import os, shutil, io
+from backend.invoice_pdf import generate_invoice_pdf
+from fastapi.responses import StreamingResponse
 
 load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -18,7 +18,7 @@ if not DATABASE_URL:
 engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine)
 
-# Create tables if they don't exist
+# create tables
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="MedStore API")
@@ -105,7 +105,7 @@ def list_batches():
 @app.get("/expiry-alerts")
 def expiry_alerts(days: int = 30):
     db = SessionLocal()
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     cutoff = datetime.utcnow().date() + timedelta(days=days)
     results = db.query(Batch).filter(Batch.expiry_date != None, Batch.expiry_date <= cutoff).all()
     out = []
@@ -135,4 +135,120 @@ def list_suppliers():
     db.close()
     return out
 
-# NOTE: Purchases and sales endpoints are left simple for you to extend.
+# Purchases
+class PurchaseItemIn(BaseModel):
+    product_id: int
+    batch_no: str | None = None
+    qty: int
+    price: float | None = None
+    expiry_date: date | None = None
+
+class PurchaseCreate(BaseModel):
+    supplier_id: int | None = None
+    items: list[PurchaseItemIn]
+
+@app.post("/purchases")
+def create_purchase(p: PurchaseCreate):
+    db = SessionLocal()
+    purchase = Purchase(supplier_id=p.supplier_id, date=datetime.utcnow(), total=0.0)
+    db.add(purchase); db.commit(); db.refresh(purchase)
+    total = 0.0
+    for it in p.items:
+        # create batch for each item
+        batch = Batch(product_id=it.product_id, batch_no=it.batch_no, quantity=it.qty, purchase_price=it.price, mrp=it.price, expiry_date=it.expiry_date)
+        db.add(batch); db.commit(); db.refresh(batch)
+        pi = PurchaseItem(purchase_id=purchase.id, batch_id=batch.id, qty=it.qty, price=it.price)
+        db.add(pi); db.commit()
+        total += (it.price or 0.0) * it.qty
+    purchase.total = total
+    db.add(purchase); db.commit(); db.refresh(purchase)
+    db.close()
+    return {"id": purchase.id, "total": purchase.total}
+
+@app.get("/purchases")
+def list_purchases():
+    db = SessionLocal()
+    purchases = db.query(Purchase).all()
+    out = []
+    for pur in purchases:
+        out.append({"id": pur.id, "supplier_id": pur.supplier_id, "total": pur.total, "date": pur.date})
+    db.close()
+    return out
+
+# Sales
+class SaleItemIn(BaseModel):
+    product_id: int
+    qty: int
+    price: float | None = None
+
+class SaleCreate(BaseModel):
+    customer_name: str | None = None
+    items: list[SaleItemIn]
+
+@app.post("/sales")
+def create_sale(s: SaleCreate):
+    db = SessionLocal()
+    sale = Sale(customer_name=s.customer_name, date=datetime.utcnow(), total=0.0)
+    db.add(sale); db.commit(); db.refresh(sale)
+    subtotal = 0.0
+
+    for it in s.items:
+        need = it.qty
+        # FIFO: order batches by expiry_date (nulls last) then id
+        batches = db.query(Batch).filter(Batch.product_id == it.product_id, Batch.quantity > 0).order_by(Batch.expiry_date.asc().nulls_last(), Batch.id.asc()).all()
+        for b in batches:
+            if need <= 0:
+                break
+            take = min(b.quantity, need)
+            # decrement batch
+            b.quantity -= take
+            db.add(b); db.commit()
+            si = SaleItem(sale_id=sale.id, batch_id=b.id, qty=take, price=it.price or 0.0)
+            db.add(si); db.commit()
+            subtotal += (it.price or 0.0) * take
+            need -= take
+        if need > 0:
+            db.rollback()
+            db.close()
+            raise HTTPException(400, f"Insufficient stock for product {it.product_id}")
+
+    tax = subtotal * (12.0 / 100.0)
+    total = subtotal + tax
+    sale.total = total
+    db.add(sale); db.commit(); db.refresh(sale)
+
+    # build sale items detail for invoice
+    sale_items = []
+    items = db.query(SaleItem).filter(SaleItem.sale_id == sale.id).all()
+    for i in items:
+        prod = db.query(Product).get(db.query(Batch).get(i.batch_id).product_id)
+        sale_items.append({"product_name": prod.name if prod else 'Item', "qty": i.qty, "price": i.price})
+
+    db.close()
+    return {"id": sale.id, "total": sale.total}
+
+@app.get("/sales")
+def list_sales():
+    db = SessionLocal()
+    sales = db.query(Sale).all()
+    out = [{"id": x.id, "customer_name": x.customer_name, "total": x.total, "date": x.date} for x in sales]
+    db.close()
+    return out
+
+@app.get("/invoices/{sale_id}/pdf")
+def invoice_pdf(sale_id: int):
+    db = SessionLocal()
+    sale = db.query(Sale).get(sale_id)
+    if not sale:
+        db.close()
+        raise HTTPException(404, "Sale not found")
+    items = db.query(SaleItem).filter(SaleItem.sale_id == sale.id).all()
+    sale_items = []
+    for it in items:
+        batch = db.query(Batch).get(it.batch_id)
+        prod = db.query(Product).get(batch.product_id) if batch else None
+        sale_items.append({"product_name": prod.name if prod else 'Item', "qty": it.qty, "price": it.price})
+
+    pdfbuf = generate_invoice_pdf(sale, sale_items, db, db)
+    db.close()
+    return StreamingResponse(pdfbuf, media_type='application/pdf', headers={"Content-Disposition": f"attachment; filename=invoice_{sale_id}.pdf"})
